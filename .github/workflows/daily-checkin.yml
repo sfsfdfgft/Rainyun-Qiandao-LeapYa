@@ -161,6 +161,7 @@ jobs:
           SMTP_USER: ${{ secrets.SMTP_USER }}
           SMTP_PASS: ${{ secrets.SMTP_PASS }}
           SMTP_TO: ${{ secrets.SMTP_TO }}
+          PROXY_API_URL: ${{ secrets.PROXY_API_URL }}
           # 运行配置
           RUN_MODE: 'once'  # 单次运行模式，执行完就退出
           CLEAN_BROWSER: 'true'  # 干净浏览器：不注入 stealth/指纹脚本，Xvfb 有头运行
