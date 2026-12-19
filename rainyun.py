@@ -1283,39 +1283,103 @@ def generate_fingerprint_script(account_id: str):
 
 def get_proxy_ip():
     """
-    从代理接口获取代理IP
-    每个账号单独调用一次，获取独立的代理IP
+    从代理接口获取代理IP（支持单代理与批量列表两种返回格式）
+    每个账号单独调用一次，获取独立的代理IP。
+
+    批量格式（如站大爷 return_type=3/6）返回 data.proxy_list 数组，
+    其中混有 http/socks4/socks5；浏览器代理只支持 http，故筛出 http 后
+    并发验证（以 app.rainyun.com 为探针，200 且 <=3s 才算可用），返回可用的。
     """
     import requests
     import json
-    
+    import concurrent.futures
+
     proxy_api_url = os.getenv("PROXY_API_URL", "").strip()
-    
+
     if not proxy_api_url:
         return None
-    
+
     try:
-        # 请求前随机延迟，防止并发打挂接口
-        delay = random.uniform(0.5, 2.0)
+        # 请求前随机延迟，防止并发打挂接口（接口通常限流 1 秒/次）
+        delay = random.uniform(1.2, 2.5)
         logger.debug(f"请求代理接口前延迟 {delay:.2f} 秒")
         time.sleep(delay)
-        
-        logger.info(f"正在从代理接口获取IP...")
-        response = requests.get(proxy_api_url, timeout=10)
-        
+
+        logger.info("正在从代理接口获取IP...")
+        response = requests.get(proxy_api_url, timeout=15)
+
         if response.status_code != 200:
             logger.error(f"代理接口请求失败，状态码: {response.status_code}")
             return None
-        
+
+        # 先尝试解析批量列表格式（data.proxy_list）
+        batch = None
+        try:
+            payload = json.loads(response.text)
+            node = payload
+            if isinstance(node, dict) and "data" in node and isinstance(node["data"], dict):
+                node = node["data"]
+            if isinstance(node, dict) and "proxy_list" in node and isinstance(node["proxy_list"], list):
+                batch = node["proxy_list"]
+        except (json.JSONDecodeError, TypeError, ValueError):
+            pass
+
+        if batch:
+            # 只保留 http 协议（init_selenium 用 --proxy-server=http://，socks 需额外插件）
+            candidates = []
+            for item in batch:
+                if not isinstance(item, dict):
+                    continue
+                proto = str(item.get("protocol", "")).lower()
+                ip = item.get("ip")
+                port = item.get("port")
+                if proto in ("http", "https", "") and ip and port:
+                    candidates.append(f"{ip}:{port}")
+            candidates = list(dict.fromkeys(candidates))  # 去重保序
+            random.shuffle(candidates)  # 打散，让两个账号拿到不同 IP
+            logger.info(f"代理接口返回 {len(batch)} 条，其中 http 候选 {len(candidates)} 个，并发验证...")
+
+            def _verify(p):
+                try:
+                    px = {"http": f"http://{p}", "https": f"http://{p}"}
+                    resp = requests.get("https://app.rainyun.com/", proxies=px, timeout=6)
+                    if resp.status_code == 200 and resp.elapsed.total_seconds() <= 3:
+                        return p
+                except Exception:
+                    pass
+                return None
+
+            working = []
+            lock = threading.Lock()
+            stop = threading.Event()
+            ex = concurrent.futures.ThreadPoolExecutor(max_workers=32)
+            try:
+                fmap = {ex.submit(_verify, p): p for p in candidates}
+                for fut in concurrent.futures.as_completed(fmap):
+                    r = fut.result()
+                    if r:
+                        with lock:
+                            working.append(r)
+                            stop.set()  # 找到 1 个可用即停
+                            break
+            finally:
+                ex.shutdown(wait=False)
+
+            if working:
+                logger.info(f"获取到可用代理IP: {working[0]}（验证通过 {len(working)} 个）")
+                return working[0]
+            logger.error("代理接口返回的 http 代理均未通过验证")
+            return None
+
+        # 兼容单代理格式
         proxy = parse_proxy_response(response.text)
-        
         if not proxy:
             logger.error(f"代理接口返回格式无法解析: {response.text[:100]}")
             return None
-        
+
         logger.info(f"获取到代理IP: {proxy}")
         return proxy
-        
+
     except requests.Timeout:
         logger.error("代理接口请求超时")
         return None
