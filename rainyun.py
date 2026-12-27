@@ -1281,7 +1281,7 @@ def generate_fingerprint_script(account_id: str):
     return fingerprint_script
 
 
-def get_proxy_ip():
+def get_proxy_ip(exclude_ips=None):
     """
     从代理接口获取代理IP（支持单代理与批量列表两种返回格式）
     每个账号单独调用一次，获取独立的代理IP。
@@ -1336,22 +1336,30 @@ def get_proxy_ip():
                 if proto in ("http", "https", "") and ip and port:
                     candidates.append(f"{ip}:{port}")
             candidates = list(dict.fromkeys(candidates))  # 去重保序
+            exclude = set(exclude_ips or ())
+            if exclude:
+                before = len(candidates)
+                candidates = [c for c in candidates if c not in exclude]
+                logger.info(f"排除 {before - len(candidates)} 个已失败代理，剩余 {len(candidates)} 个候选")
             random.shuffle(candidates)  # 打散，让两个账号拿到不同 IP
             logger.info(f"代理接口返回 {len(batch)} 条，其中 http 候选 {len(candidates)} 个，并发验证...")
 
             def _verify(p):
-                try:
-                    px = {"http": f"http://{p}", "https": f"http://{p}"}
-                    resp = requests.get("https://app.rainyun.com/", proxies=px, timeout=6)
-                    if resp.status_code == 200 and resp.elapsed.total_seconds() <= 3:
-                        return p
-                except Exception:
-                    pass
-                return None
+                # 免费代理常见"单次探针能过、Chrome 建 CONNECT 隧道就断"的半死状态，
+                # 连续 2 次短间隔探针都通过才纳入，显著降低 ERR_TUNNEL_CONNECTION_FAILED
+                px = {"http": f"http://{p}", "https": f"http://{p}"}
+                for _ in range(2):
+                    try:
+                        resp = requests.get("https://app.rainyun.com/", proxies=px, timeout=6)
+                        if resp.status_code != 200 or resp.elapsed.total_seconds() > 3:
+                            return None
+                    except Exception:
+                        return None
+                    time.sleep(0.3)
+                return p
 
             working = []
             lock = threading.Lock()
-            stop = threading.Event()
             ex = concurrent.futures.ThreadPoolExecutor(max_workers=32)
             try:
                 fmap = {ex.submit(_verify, p): p for p in candidates}
@@ -1360,14 +1368,13 @@ def get_proxy_ip():
                     if r:
                         with lock:
                             working.append(r)
-                            stop.set()  # 找到 1 个可用即停
-                            break
             finally:
-                ex.shutdown(wait=False)
+                ex.shutdown(wait=True)
 
             if working:
-                logger.info(f"获取到可用代理IP: {working[0]}（验证通过 {len(working)} 个）")
-                return working[0]
+                chosen = random.choice(working)
+                logger.info(f"获取到可用代理IP: {chosen}（验证通过 {len(working)} 个）")
+                return chosen
             logger.error("代理接口返回的 http 代理均未通过验证")
             return None
 
@@ -3284,7 +3291,7 @@ def load_cookies(driver, account_id):
         # 会抛 WebDriverException，需要向上传播以便调用方区分"代理失败"和"Cookie 文件缺失"
         error_msg = str(e)
         if any(kw in error_msg for kw in (
-            "ERR_PROXY", "ERR_INTERNET_DISCONNECTED", "ERR_NAME_NOT_RESOLVED",
+            "ERR_PROXY", "ERR_TUNNEL_CONNECTION_FAILED", "ERR_INTERNET_DISCONNECTED", "ERR_NAME_NOT_RESOLVED",
             "ERR_CONNECTION", "ERR_TIMED_OUT", "Timed out receiving message from renderer"
         )):
             logger.warning(f"加载 Cookie 时页面连接失败: {e}")
@@ -3336,7 +3343,7 @@ def run_checkin(account_user=None, account_pwd=None, reuse_proxy=None, failed_pr
         proxy_api_url = os.getenv("PROXY_API_URL", "").strip()
         if proxy_api_url:
             # 优先使用配置的代理接口（付费/自建）
-            proxy = get_proxy_ip()
+            proxy = get_proxy_ip(exclude_ips=failed_proxies)
             if proxy:
                 # 验证代理可用性
                 if validate_proxy(proxy):
@@ -3429,7 +3436,7 @@ def run_checkin(account_user=None, account_pwd=None, reuse_proxy=None, failed_pr
             time.sleep(3)
         except WebDriverException as e:
             error_msg = str(e)
-            if any(kw in error_msg for kw in ("ERR_PROXY", "ERR_INTERNET_DISCONNECTED", "ERR_NAME_NOT_RESOLVED", "ERR_TIMED_OUT", "ERR_CONNECTION", "Timed out receiving message from renderer")):
+            if any(kw in error_msg for kw in ("ERR_PROXY", "ERR_TUNNEL_CONNECTION_FAILED", "ERR_INTERNET_DISCONNECTED", "ERR_NAME_NOT_RESOLVED", "ERR_TIMED_OUT", "ERR_CONNECTION", "Timed out receiving message from renderer")):
                 # 直连场景下页面加载超时通常是网络波动或服务端响应慢，不是代理问题，不应判为 proxy_failed
                 diagnose_page_load_failure(driver, proxy)
                 is_proxy_issue = proxy is not None
@@ -3802,7 +3809,7 @@ def run_checkin(account_user=None, account_pwd=None, reuse_proxy=None, failed_pr
         error_msg = str(e)
         # 判断异常是否由代理引起（ERR_PROXY_CONNECTION_FAILED、renderer 超时等）
         is_proxy_error = any(kw in error_msg for kw in (
-            "ERR_PROXY", "ERR_INTERNET_DISCONNECTED", "ERR_NAME_NOT_RESOLVED",
+            "ERR_PROXY", "ERR_TUNNEL_CONNECTION_FAILED", "ERR_INTERNET_DISCONNECTED", "ERR_NAME_NOT_RESOLVED",
             "ERR_TIMED_OUT", "ERR_CONNECTION", "Timed out receiving message from renderer"
         ))
         # 代理环境下，元素找不到通常是代理过慢导致页面 JS 未完整渲染
